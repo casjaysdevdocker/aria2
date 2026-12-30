@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-##@Version           :  202606261600-git
+##@Version           :  202612301121-git
 # @@Author           :  Jason Hempstead
 # @@Contact          :  jason@casjaysdev.pro
 # @@License          :  WTFPL
 # @@ReadME           :  00-aria2c.sh --help
 # @@Copyright        :  Copyright: (c) 2026 Jason Hempstead, Casjays Developments
-# @@Created          :  Wednesday, May 13, 2026 14:34 EDT
+# @@Created          :  Wednesday, Dec 30, 2026 11:21 EST
 # @@File             :  00-aria2c.sh
-# @@Description      :  Init script for aria2c download manager + nginx/AriaNg frontend
+# @@Description      :
 # @@Changelog        :  New script
-# @@TODO             :  Better documentation
 # @@Other            :
 # @@Resource         :
 # @@Terminal App     :  no
@@ -20,11 +19,12 @@
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # shellcheck disable=SC1001,SC1003,SC2001,SC2003,SC2016,SC2031,SC2090,SC2115,SC2120,SC2155,SC2199,SC2229,SC2317,SC2329
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-set -e
+set -eo pipefail
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # run trap command on exit
 trap '__trap_err_handler' ERR
-trap 'retVal=$?;if [ "$SERVICE_IS_RUNNING" != "yes" ] && [ -f "$SERVICE_PID_FILE" ]; then rm -Rf "$SERVICE_PID_FILE"; fi;exit $retVal' SIGINT SIGTERM SIGPWR
+trap 'retVal=$?;if ! __is_true "$SERVICE_IS_RUNNING" && [ -f "$SERVICE_PID_FILE" ]; then rm -Rf "$SERVICE_PID_FILE"; fi;exit $retVal' SIGINT SIGTERM
+trap 'retVal=$?;if ! __is_true "$SERVICE_IS_RUNNING" && [ -f "$SERVICE_PID_FILE" ]; then rm -Rf "$SERVICE_PID_FILE"; fi;exit $retVal' SIGPWR 2>/dev/null || true
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # ERR trap handler - smart about critical vs non-critical errors
 __trap_err_handler() {
@@ -41,15 +41,18 @@ __trap_err_handler() {
     return 0
   fi
   # Critical error - but only fail if service hasn't started yet
-  if [ "$SERVICE_IS_RUNNING" != "yes" ]; then
-    echo "Critical error (exit $retVal): $command" >&2
+  if ! __is_true "$SERVICE_IS_RUNNING"; then
+    echo "❌ Critical error (exit $retVal): $command" >&2
+    # the monitor must not report this stop as a successful one
+    : >/run/.service_failed
     kill -TERM 1 2>/dev/null || exit $retVal
   fi
   return 0
 }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
+VERSION="202612301121-git"
 SCRIPT_FILE="$0"
-SERVICE_NAME="aria2c"
+SERVICE_NAME="aria2"
 SCRIPT_NAME="${SCRIPT_FILE##*/}"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Function to exit appropriately based on context
@@ -64,22 +67,27 @@ __script_exit() {
   fi
 }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
+# Load shared boolean helpers before checking service settings.
+if [ -f "/usr/local/etc/docker/functions/entrypoint.sh" ]; then
+  . "/usr/local/etc/docker/functions/entrypoint.sh"
+fi
 # Exit if service is disabled
-if [ -n "$ARIA2C_ENABLED" ]; then
-  if [ "$ARIA2C_ENABLED" != "yes" ]; then
+_service_enabled="${ARIA2C_ENABLED:-$ARIA2C_APPNAME_ENABLED}"
+if [ -n "$_service_enabled" ]; then
+  if __is_false "$_service_enabled"; then
     export SERVICE_DISABLED="$SERVICE_NAME"
-    __script_exit 0
+    return 0 2>/dev/null || exit 0
+  elif ! __is_true "$_service_enabled"; then
+    echo "Ignoring unrecognized ARIA2C_ENABLED value" >&2
   fi
 fi
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # setup debugging - https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html
 [ -f "/config/.debug" ] && [ -z "$DEBUGGER_OPTIONS" ] && export DEBUGGER_OPTIONS="$(<"/config/.debug")" || DEBUGGER_OPTIONS="${DEBUGGER_OPTIONS:-}"
-if [ "$DEBUGGER" = "on" ] || [ -f "/config/.debug" ]; then
+if __is_true "$DEBUGGER" || [ -f "/config/.debug" ]; then
   echo "Enabling debugging"
-  set -xo pipefail -x$DEBUGGER_OPTIONS
+  [ -n "$DEBUGGER_OPTIONS" ] && set -"$DEBUGGER_OPTIONS"
   export DEBUGGER="on"
-else
-  set -o pipefail
 fi
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 export PATH="/usr/local/etc/docker/bin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"
@@ -88,11 +96,20 @@ export PATH="/usr/local/etc/docker/bin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/s
 if [ -f "/usr/local/etc/docker/functions/entrypoint.sh" ]; then
   . "/usr/local/etc/docker/functions/entrypoint.sh"
 fi
+# repo owned function files, the same ones entrypoint.sh loads
+for set_local in "/usr/local/etc/docker/functions"/*.sh; do
+  if [ -f "$set_local" ] && [ "${set_local##*/}" != "entrypoint.sh" ]; then
+    . "$set_local"
+  fi
+done
+unset set_local
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# import variables
-for set_env in "/root/env.sh" "/usr/local/etc/docker/env"/*.sh "/config/env"/*.sh; do
+# fill unset settings, then import the user files
+__set_env_defaults
+# the user files are read last so they win
+for set_env in "/config/env"/*.sh; do
   if [ -f "$set_env" ]; then
-    . "$set_env"
+    . "$set_env" || true
   fi
 done
 # - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -100,18 +117,68 @@ done
 if [ ! -f "/run/.start_init_scripts.pid" ]; then
   echo "__start_init_scripts function hasn't been Initialized" >&2
   SERVICE_IS_RUNNING="no"
-  __script_exit 1
+  return 1 2>/dev/null || exit 1
 fi
 # Clean up any stale PID file for this service on startup
 if [ -n "$SERVICE_NAME" ] && [ -f "/run/init.d/$SERVICE_NAME.pid" ]; then
   old_pid=$(<"/run/init.d/$SERVICE_NAME.pid") 2>/dev/null
   if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
-    echo "Removing stale PID file for $SERVICE_NAME"
     rm -f "/run/init.d/$SERVICE_NAME.pid"
+    __is_true "$DEBUGGER" && echo "Removed stale PID file for $SERVICE_NAME"
   fi
 fi
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Custom functions
+__execute_prerun_local() {
+  mkdir -p /config/nginx /run/nginx /data/logs/nginx
+  if [ ! -s /config/nginx/nginx.conf ]; then
+    cp /etc/nginx/nginx.conf /config/nginx/nginx.conf
+  fi
+}
+__run_pre_execute_checks_local() {
+  local tracker_url="${CUSTOM_TRACKER_URL:-}"
+  if ! /usr/local/bin/tracker.sh "$CONF_DIR/aria2.conf" "$tracker_url"; then
+    echo "Warning: tracker update failed; continuing with configured trackers" >&2
+  fi
+}
+__update_conf_files_local() {
+  local rpc_port="${RPC_PORT:-6800}" service_port="${SERVICE_PORT:-80}" rpc_secret="${RPC_SECRET:-}"
+  local escaped_secret nginx_conf="/config/nginx/nginx.conf"
+  if ! [[ "$rpc_port" =~ ^[0-9]+$ ]] || ((rpc_port < 1 || rpc_port > 65535)); then
+    echo "RPC_PORT must be an integer from 1 through 65535" >&2
+    return 78
+  fi
+  if ! [[ "$service_port" =~ ^[0-9]+$ ]] || ((service_port < 1 || service_port > 65535)); then
+    echo "SERVICE_PORT must be an integer from 1 through 65535" >&2
+    return 78
+  fi
+  if [[ "$rpc_secret" == *$'\n'* || "$rpc_secret" == *$'\r'* ]]; then
+    echo "RPC_SECRET must not contain a newline" >&2
+    return 78
+  fi
+  if [ ! -f "$CONF_DIR/aria2.conf" ]; then
+    mkdir -p "$CONF_DIR"
+    cp /etc/aria2/aria2.conf "$CONF_DIR/aria2.conf"
+  fi
+  if [ ! -f "$nginx_conf" ]; then
+    mkdir -p "${nginx_conf%/*}"
+    cp /etc/nginx/nginx.conf "$nginx_conf"
+  fi
+  escaped_secret="${rpc_secret//\\/\\\\}"
+  escaped_secret="${escaped_secret//&/\\&}"
+  escaped_secret="${escaped_secret//|/\\|}"
+  sed -i -E "s|^rpc-listen-port=.*|rpc-listen-port=$rpc_port|" "$CONF_DIR/aria2.conf"
+  if [ -n "$rpc_secret" ]; then
+    sed -i -E "s|^rpc-secret=.*|rpc-secret=$escaped_secret|" "$CONF_DIR/aria2.conf"
+  else
+    sed -i -E 's|^rpc-secret=.*|#rpc-secret=|' "$CONF_DIR/aria2.conf"
+  fi
+  sed -i -E \
+    -e "s|listen[[:space:]]+[^;]+;|listen $service_port;|" \
+    -e "s#127\.0\.0\.1:(REPLACE_RPC_PORT|[0-9]+)/jsonrpc#127.0.0.1:$rpc_port/jsonrpc#g" \
+    "$nginx_conf"
+  nginx -t -c "$nginx_conf"
+}
 
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Script to execute
@@ -119,8 +186,10 @@ START_SCRIPT="/usr/local/etc/docker/exec/$SERVICE_NAME"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Reset environment before executing service
 RESET_ENV="no"
+# signal that stops this service when the monitor shuts it down, TERM when empty
+SERVICE_STOP_SIGNAL="TERM"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# Set webroot - AriaNg web UI
+# Set webroot
 WWW_ROOT_DIR="/usr/local/share/ariang"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Default predefined variables
@@ -143,10 +212,10 @@ RUN_DIR="/run/aria2"
 LOG_DIR="/data/logs/aria2"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Set the working dir
-WORK_DIR=""
+WORK_DIR="/data/downloads/aria2"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# port which service is listening on (aria2c RPC port)
-SERVICE_PORT="6800"
+# port which service is listening on
+SERVICE_PORT="${SERVICE_PORT:-80}"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # User to use to launch service - IE: postgres
 # normally root
@@ -169,17 +238,17 @@ SERVICE_UID="0"
 SERVICE_GID="0"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # execute command variables - keep single quotes variables will be expanded later
-# wrapper: launches aria2c in background then execs nginx in foreground
+# command to execute — set to the service binary (e.g. 'nginx'); leave empty for init-only scripts
 EXEC_CMD_BIN='/usr/local/etc/docker/bin/start-aria2'
 # command arguments
 EXEC_CMD_ARGS=''
 # execute script before
 EXEC_PRE_SCRIPT=''
-# Set to 'yes' so PID sentinel is tracked
+# Set to 'no' for configuration services (no daemon process), leave blank for actual services
 SERVICE_USES_PID='yes'
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Is this service a web server
-IS_WEB_SERVER="no"
+IS_WEB_SERVER="yes"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Is this service a database server
 IS_DATABASE_SERVICE="no"
@@ -187,7 +256,7 @@ IS_DATABASE_SERVICE="no"
 # Does this service use a database server
 USES_DATABASE_SERVICE="no"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# Set default type - [custom,sqlite,redis,postgres,mariadb,mysql,couchdb,mongodb,supabase]
+# Set defualt type - [custom,sqlite,redis,postgres,mariadb,mysql,couchdb,mongodb,supabase]
 DATABASE_SERVICE_TYPE="sqlite"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Show message before execute
@@ -198,10 +267,6 @@ POST_EXECUTE_WAIT_TIME="1"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Update path var
 PATH="$PATH:."
-# - - - - - - - - - - - - - - - - - - - - - - - - -
-# Lets get containers ip address
-IP4_ADDRESS="$(__get_ip4)"
-IP6_ADDRESS="$(__get_ip6)"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Where to save passwords to
 # directory to save username/password for root user
@@ -237,15 +302,15 @@ fi
 # Additional variables
 
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# Specify custom directories to be created
+# Specifiy custom directories to be created
 ADD_APPLICATION_FILES=""
 ADD_APPLICATION_DIRS=""
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 APPLICATION_FILES="$LOG_DIR/$SERVICE_NAME.log"
 APPLICATION_DIRS="$ETC_DIR $CONF_DIR $DATA_DIR $LOG_DIR $TMP_DIR $RUN_DIR $VAR_DIR"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# Additional config dirs - will be copied to /etc/$name
-ADDITIONAL_CONFIG_DIRS=""
+# Additional config dirs - will be Copied to /etc/$name
+ADDITIONAL_CONFIG_DIRS="/config/nginx"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # define variables that need to be loaded into the service - escape quotes - var=\"value\",other=\"test\"
 CMD_ENV=""
@@ -266,7 +331,7 @@ __run_precopy() {
   # Define actions/commands
 
   # allow custom functions
-  if builtin type -t __run_precopy_local | grep -q 'function'; then
+  if declare -F __run_precopy_local >/dev/null; then
     __run_precopy_local
   fi
 }
@@ -278,7 +343,7 @@ __execute_prerun() {
   # Define actions/commands
 
   # allow custom functions
-  if builtin type -t __execute_prerun_local | grep -q 'function'; then
+  if declare -F __execute_prerun_local >/dev/null; then
     __execute_prerun_local
   fi
 }
@@ -291,16 +356,13 @@ __run_pre_execute_checks() {
   local pre_execute_checks_MessageST="Running preexecute check for $SERVICE_NAME"
   # message to show at completion
   local pre_execute_checks_MessageEnd="Finished preexecute check for $SERVICE_NAME"
-  __banner "$pre_execute_checks_MessageST"
+  __is_true "$DEBUGGER" && __banner "$pre_execute_checks_MessageST"
   # Put command to execute in parentheses
   {
-    echo "--------------------[BitTorrent Trackers]--------------------"
-    /usr/local/bin/tracker.sh "$CONF_DIR/aria2.conf" "$CUSTOM_TRACKER_URL" | tee "$LOG_DIR/trackers.log" >/dev/null
-    echo "-----------------[End of Trackers Scripts]--------------------"
     true
   }
   exitStatus=$?
-  __banner "$pre_execute_checks_MessageEnd: Status $exitStatus"
+  __is_true "$DEBUGGER" && __banner "$pre_execute_checks_MessageEnd: Status $exitStatus"
 
   # show exit message
   if [ $exitStatus -ne 0 ]; then
@@ -311,7 +373,7 @@ __run_pre_execute_checks() {
     __script_exit 1
   fi
   # allow custom functions
-  if builtin type -t __run_pre_execute_checks_local | grep -q 'function'; then
+  if declare -F __run_pre_execute_checks_local >/dev/null; then
     __run_pre_execute_checks_local
   fi
   # exit function
@@ -324,15 +386,6 @@ __update_conf_files() {
   local exitCode=0
   # set hostname
   local sysname="${SERVER_NAME:-${FULL_DOMAIN_NAME:-$HOSTNAME}}"
-  local get_data_dir
-  local get_config
-  local get_session_file
-  local rpc_port="${RPC_PORT:-${RPC_LISTEN:-6800}}"
-  local dht_port="$DHT_LISTEN_PORT"
-  local secret_rpc_base64=""
-  get_data_dir="$(grep -Rs 'dir=' "/config/aria2/aria2.conf" | awk -F'=' '{print $2}')"
-  get_config="$(find "$WWW_ROOT_DIR/js" -name 'aria-ng-*.min.js' 2>/dev/null | grep -v 'f1dd57abb9.min' | head -n1 || true)"
-  get_session_file="$(grep -Rs 'aria2.session' "/config/aria2/aria2.conf" | awk -F'=' '{print $2}' | head -n1)"
   # - - - - - - - - - - - - - - - - - - - - - - - - -
   # delete files
   #__rm ""
@@ -342,47 +395,15 @@ __update_conf_files() {
 
   # - - - - - - - - - - - - - - - - - - - - - - - - -
   # replace variables
-  __replace "REPLACE_RPC_PORT" "$rpc_port" "$CONF_DIR/aria2.conf"
-  __replace "REPLACE_SERVER_ADDR" "$CONTAINER_IP4_ADDRESS" "$CONF_DIR/aria-ng.config.js"
-  # if [ -n "$RPC_SECRET" ]; then
-  #   echo "Changing rpc secret to $RPC_SECRET"
-  #   secret_rpc_base64="$(printf '%s' "$RPC_SECRET" | base64 -w 0)"
-  #   if grep -sq "rpc-secret=" "$CONF_DIR/aria2.conf"; then
-  #     __replace "#rpc-secret=" "rpc-secret=" "$CONF_DIR/aria2.conf"
-  #     __replace "REPLACE_RPC_SECRET" "$RPC_SECRET" "$CONF_DIR/aria2.conf"
-  #     echo "Setting $secret_rpc_base64 in $CONF_DIR/aria-ng.config.js"
-  #     __replace "REPLACE_RPC_SECRET" "$secret_rpc_base64" "$CONF_DIR/aria-ng.config.js"
-  #   else
-  #     echo "rpc-secret=$RPC_SECRET" >>"$CONF_DIR/aria2.conf"
-  #   fi
-  # else
-  __replace "rpc-secret=" "#rpc-secret=" "$CONF_DIR/aria2.conf"
-  __replace "REPLACE_RPC_SECRET" "" "$CONF_DIR/aria-ng.config.js"
-  # fi
-  if [ -n "$dht_port" ]; then
-    sed -i "s@^\(listen-port=\).*@\1$dht_port@" "$CONF_DIR/aria2.conf"
-    sed -i "s@^\(dht-listen-port=\).*@\1$dht_port@" "$CONF_DIR/aria2.conf"
-  fi
-  sed -i "s@\(move-log=\).*@\1$LOG_DIR/move.log@" "$CONF_DIR/aria2.conf"
-  sed -i "s@\(upload-log=\).*@\1$LOG_DIR/upload.log@" "$CONF_DIR/aria2.conf"
-  if [ -n "$FILE_ALLOCATION" ]; then
-    sed -i "s@^\(file-allocation=\).*@\1${FILE_ALLOCATION}@" "$CONF_DIR/aria2.conf"
-  fi
+  # __replace "" "" "$CONF_DIR/aria2c.conf"
+  # replace variables recursively
+  # __find_replace "" "" "$CONF_DIR"
+
   # - - - - - - - - - - - - - - - - - - - - - - - - -
   # define actions
-  [ -n "$get_session_file" ] && touch "$get_session_file"
-  if [ -n "$get_data_dir" ]; then
-    [ -d "$get_data_dir" ] || mkdir -p "$get_data_dir"
-  fi
-  if [ -f "$CONF_DIR/aria-ng.config.js" ]; then
-    if [ -n "$get_config" ]; then
-      rm -Rf "$get_config"
-      cp -Rf "$CONF_DIR/aria-ng.config.js" "$get_config"
-    fi
-    cp -Rf "$CONF_DIR/aria-ng.config.js" "$WWW_ROOT_DIR/js/aria-ng-f1dd57abb9.min.js"
-  fi
+
   # allow custom functions
-  if builtin type -t __update_conf_files_local | grep -q 'function'; then
+  if declare -F __update_conf_files_local >/dev/null; then
     __update_conf_files_local
   fi
   # exit function
@@ -404,9 +425,9 @@ __pre_execute() {
   # unset unneeded variables
   unset sysname
   # Lets wait a few seconds before continuing
-  sleep 5
+  sleep 2
   # allow custom functions
-  if builtin type -t __pre_execute_local | grep -q 'function'; then
+  if declare -F __pre_execute_local >/dev/null; then
     __pre_execute_local
   fi
   # exit function
@@ -431,21 +452,15 @@ __post_execute() {
   sleep $waitTime
   # execute commands after waiting
   (
-    # show message
-    __banner "$postMessageST"
+    __is_true "$DEBUGGER" && __banner "$postMessageST"
     # commands to execute
     sleep 5
-    # show exit message
-    __banner "$postMessageEnd: Status $retVal"
+    __is_true "$DEBUGGER" && __banner "$postMessageEnd: Status $retVal"
   ) 2>"/dev/stderr" | tee -p -a "/data/logs/init.txt" &
-  pid=$!
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    retVal=0
-  else
-    retVal=10
-  fi
+  # fire-and-forget: backgrounded subshell always succeeds at launch
+  retVal=0
   # allow custom functions
-  if builtin type -t __post_execute_local | grep -q 'function'; then
+  if declare -F __post_execute_local >/dev/null; then
     __post_execute_local
   fi
   # exit function
@@ -461,7 +476,7 @@ __pre_message() {
   # execute commands
 
   # allow custom functions
-  if builtin type -t __pre_message_local | grep -q 'function'; then
+  if declare -F __pre_message_local >/dev/null; then
     __pre_message_local
   fi
   # exit function
@@ -475,7 +490,7 @@ __update_ssl_conf() {
   # execute commands
 
   # allow custom functions
-  if builtin type -t __update_ssl_conf_local | grep -q 'function'; then
+  if declare -F __update_ssl_conf_local >/dev/null; then
     __update_ssl_conf_local
   fi
   # set exitCode
@@ -484,44 +499,45 @@ __update_ssl_conf() {
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 __create_service_env() {
   local exitCode=0
+  [ -d "/config/env" ] || mkdir -p "/config/env" 2>/dev/null
   if [ ! -f "/config/env/${SERVICE_NAME:-$SCRIPT_NAME}.sh" ]; then
     cat <<EOF | tee -p "/config/env/${SERVICE_NAME:-$SCRIPT_NAME}.sh" &>/dev/null
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # root/admin user info [password/random]
 #ENV_ROOT_USER_NAME="${ENV_ROOT_USER_NAME:-$ARIA2C_ROOT_USER_NAME}"   # root user name
 #ENV_ROOT_USER_PASS="${ENV_ROOT_USER_NAME:-$ARIA2C_ROOT_PASS_WORD}"   # root user password
-#root_user_name="${ENV_ROOT_USER_NAME:-$root_user_name}"              #
-#root_user_pass="${ENV_ROOT_USER_PASS:-$root_user_pass}"              #
+#root_user_name="${ENV_ROOT_USER_NAME:-$root_user_name}"                              #
+#root_user_pass="${ENV_ROOT_USER_PASS:-$root_user_pass}"                              #
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 #Normal user info [password/random]
 #ENV_USER_NAME="${ENV_USER_NAME:-$ARIA2C_USER_NAME}"                  #
 #ENV_USER_PASS="${ENV_USER_PASS:-$ARIA2C_USER_PASS_WORD}"             #
-#user_name="${ENV_USER_NAME:-$user_name}"                             # normal user name
-#user_pass="${ENV_USER_PASS:-$user_pass}"                             # normal user password
+#user_name="${ENV_USER_NAME:-$user_name}"                                             # normal user name
+#user_pass="${ENV_USER_PASS:-$user_pass}"                                             # normal user password
 
 EOF
   fi
   if [ ! -f "/config/env/${SERVICE_NAME:-$SCRIPT_NAME}.local.sh" ]; then
-  	cat <<'EOF' >"/config/env/${SERVICE_NAME:-$SCRIPT_NAME}.local.sh"
+    cat <<'EOF' >"/config/env/${SERVICE_NAME:-$SCRIPT_NAME}.local.sh"
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# Local overrides - sourced after the main env file.
-# Redefine any of these functions to customise behaviour.
+# Local overrides — sourced after the main env file.
+# Edit a function body to customise behaviour; a hook set in the init script wins.
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-__run_precopy_local() { true; }
+declare -F __run_precopy_local >/dev/null || __run_precopy_local() { true; }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-__execute_prerun_local() { true; }
+declare -F __execute_prerun_local >/dev/null || __execute_prerun_local() { true; }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-__run_pre_execute_checks_local() { true; }
+declare -F __run_pre_execute_checks_local >/dev/null || __run_pre_execute_checks_local() { true; }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-__update_conf_files_local() { true; }
+declare -F __update_conf_files_local >/dev/null || __update_conf_files_local() { true; }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-__pre_execute_local() { true; }
+declare -F __pre_execute_local >/dev/null || __pre_execute_local() { true; }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-__post_execute_local() { true; }
+declare -F __post_execute_local >/dev/null || __post_execute_local() { true; }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-__pre_message_local() { true; }
+declare -F __pre_message_local >/dev/null || __pre_message_local() { true; }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-__update_ssl_conf_local() { true; }
+declare -F __update_ssl_conf_local >/dev/null || __update_ssl_conf_local() { true; }
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 EOF
   fi
@@ -563,10 +579,8 @@ __run_start_script() {
   fi
   #
   if [ -z "$cmd" ]; then
-    __post_execute 2>"/dev/stderr" | tee -p -a "/data/logs/init.txt"
-    retVal=$?
-    __log_info "Initialization of $SCRIPT_NAME has completed"
-    __script_exit $retVal
+    __log_info "Initialization of $SCRIPT_NAME has completed (no daemon configured)"
+    return 0
   else
     # ensure the command exists
     if [ ! -x "$cmd" ]; then
@@ -582,12 +596,12 @@ __run_start_script() {
       # show message if env exists
       if [ -n "$cmd" ]; then
         if [ -n "$SERVICE_USER" ]; then
-          __log_info "Setting up $cmd to run as $SERVICE_USER"
+          __is_true "$DEBUGGER" && __log_info "Setting up $cmd to run as $SERVICE_USER"
         else
           SERVICE_USER="root"
         fi
         if [ -n "$SERVICE_PORT" ]; then
-          __log_info "$name will be running on port $SERVICE_PORT"
+          __is_true "$DEBUGGER" && __log_info "$name will be running on port $SERVICE_PORT"
         else
           SERVICE_PORT=""
         fi
@@ -604,75 +618,119 @@ __run_start_script() {
       fi
       __log_info "$message" | tee -a -p "/data/logs/init.txt"
       su_cmd touch "$SERVICE_PID_FILE"
-      if [ "$RESET_ENV" = "yes" ]; then
-        env_command="$(echo "env -i HOME=\"$home\" LC_CTYPE=\"$lc_type\" PATH=\"$path\" HOSTNAME=\"$sysname\" USER=\"${SERVICE_USER:-$RUNAS_USER}\" $extra_env")"
-        execute_command="$(__trim "$su_exec $env_command $cmd_exec")"
+      # W14: invalidate cached START_SCRIPT if key variables changed
+      local _script_hash_src="$cmd $args $SERVICE_USER $RESET_ENV $su_exec ${ENTRYPOINT_STREAM_LOGS:-no}"
+      # stderr goes to the container; in errors mode it is also kept in the service log
+      local _err_redirect='2>>"/dev/stderr"' _err_setup="" _out_redirect='>>"$LOG_DIR/$SERVICE_NAME.log"'
+      if [ "$ENTRYPOINT_STREAM_LOGS" = "errors" ] && [ -w "/proc/1/fd/2" ]; then
+        # the pipe is opened first so non-root services can be allowed to reopen it
+        _err_setup='exec 3> >(exec tee -a "$LOG_DIR/$SERVICE_NAME.log" >>/proc/1/fd/2); chmod -f 666 /proc/self/fd/3 || true'
+        _err_redirect='2>&3 3>&-'
+      elif [ "$ENTRYPOINT_STREAM_LOGS" = "all" ] && [ -w "/proc/1/fd/2" ]; then
+        # both streams reach the container and are kept in the service log
+        _err_setup='exec 3> >(exec tee -a "$LOG_DIR/$SERVICE_NAME.log" >>/proc/1/fd/2) 4> >(exec tee -a "$LOG_DIR/$SERVICE_NAME.log" >>/proc/1/fd/1); chmod -f 666 /proc/self/fd/3 /proc/self/fd/4 || true'
+        _err_redirect='2>&3 3>&- 4>&-'
+        _out_redirect='>&4'
+      fi
+      # lets the monitor stop this service and notice when it exits
+      if ! __is_false "$SERVICE_USES_PID" && ! __is_true "$CONTAINER_INIT"; then
+        printf '%s' "$SERVICE_NAME" >"${SERVICE_PID_FILE%.pid}.service"
+      fi
+      [ -n "$SERVICE_STOP_SIGNAL" ] && printf '%s' "$SERVICE_STOP_SIGNAL" >"${SERVICE_PID_FILE%.pid}.stopsignal"
+      # services running as another user must be able to reopen /dev/stdout, which is this log
+      local _log_setup='touch "$LOG_DIR/$SERVICE_NAME.log" && chmod -f 666 "$LOG_DIR/$SERVICE_NAME.log" || true'
+      local _script_hash
+      _script_hash=$(md5sum <<<"$_script_hash_src" 2>/dev/null || true)
+      _script_hash="${_script_hash:0:8}"
+      if [ -f "${START_SCRIPT}.hash" ] && [ -f "$START_SCRIPT" ]; then
+        if [ "$(<"${START_SCRIPT}.hash")" != "$_script_hash" ]; then
+          rm -f "$START_SCRIPT" "${START_SCRIPT}.hash"
+        fi
+      fi
+      if __is_true "$RESET_ENV"; then
+        # RESET_ENV=yes intentionally strips all inherited vars; only explicit vars are passed
         if [ ! -f "$START_SCRIPT" ]; then
-          cat <<EOF >"$START_SCRIPT"
-#!/usr/bin/env bash
-trap 'exitCode=\$?;[ \$exitCode -ne 0 ] && [ -f "\$SERVICE_PID_FILE" ] && rm -Rf "\$SERVICE_PID_FILE";exit \$exitCode' EXIT
-#
-set -Eeo pipefail
-# Setting up $cmd to run as ${SERVICE_USER:-root} with env
-retVal=10
-cmd="$cmd"
-args="$args"
-SERVICE_NAME="$SERVICE_NAME"
-SERVICE_PID_FILE="$SERVICE_PID_FILE"
-LOG_DIR="$LOG_DIR"
-execute_command="$execute_command"
-\$execute_command 2>"/dev/stderr" >>"\$LOG_DIR/\$SERVICE_NAME.log" &
-execPid=\$!
-sleep 1
-if [ -n "\$execPid" ] && kill -0 "\$execPid" 2>/dev/null; then
-  echo "\$execPid" >"\$SERVICE_PID_FILE"
-  retVal=0
-  printf '%s\n' "\$SERVICE_NAME: \$execPid" >"/run/healthcheck/\$SERVICE_NAME"
-else
-  retVal=10
-  echo "Failed to start $execute_command" >&2
-fi
-exit \$retVal
-
-EOF
+          # Use printf %q to safely quote each env component for embedding in the script
+          local _q_home _q_lc _q_path _q_sysname _q_svcuser _q_su _q_cmd _q_args _q_extra
+          printf -v _q_home '%q' "$home"
+          printf -v _q_lc '%q' "$lc_type"
+          printf -v _q_path '%q' "$path"
+          printf -v _q_sysname '%q' "$sysname"
+          printf -v _q_svcuser '%q' "${SERVICE_USER:-$RUNAS_USER}"
+          _q_su=''
+          [ -n "$su_exec" ] && printf -v _q_su '%q ' $su_exec
+          printf -v _q_cmd '%q' "$cmd"
+          _q_args=''
+          [ -n "$args" ] && printf -v _q_args '%q ' $args
+          _q_extra=''
+          [ -n "$extra_env" ] && printf -v _q_extra '%q ' $extra_env
+          {
+            printf '#!/usr/bin/env bash\n'
+            printf "trap 'exitCode=\$?;[ \$exitCode -ne 0 ] && [ -f \"\$SERVICE_PID_FILE\" ] && rm -Rf \"\$SERVICE_PID_FILE\";exit \$exitCode' EXIT\n"
+            printf 'set -Eeo pipefail\n'
+            printf '# Setting up %s to run as %s with env\n' "$cmd" "${SERVICE_USER:-root}"
+            printf 'retVal=10\n'
+            printf 'SERVICE_NAME=%q\n' "$SERVICE_NAME"
+            printf 'SERVICE_PID_FILE=%q\n' "$SERVICE_PID_FILE"
+            printf 'LOG_DIR=%q\n' "$LOG_DIR"
+            printf '%s\n' "$_log_setup" "$_err_setup"
+            printf '%s env -i HOME=%s LC_CTYPE=%s PATH=%s HOSTNAME=%s USER=%s %s %s %s %s %s &\n' \
+              "$_q_su" "$_q_home" "$_q_lc" "$_q_path" "$_q_sysname" "$_q_svcuser" "$_q_extra" "$_q_cmd" "$_q_args" "$_out_redirect" "$_err_redirect"
+            printf 'execPid=$!\n'
+            printf 'sleep 1\n'
+            printf 'if [ -n "$execPid" ] && kill -0 "$execPid" 2>/dev/null; then\n'
+            printf '  echo "$execPid" >"$SERVICE_PID_FILE"\n'
+            printf '  retVal=0\n'
+            printf '  printf '"'"'%%s\n'"'"' "$SERVICE_NAME: $execPid" >"/run/healthcheck/$SERVICE_NAME"\n'
+            printf 'else\n'
+            printf '  retVal=10\n'
+            printf '  echo "Failed to start service %s" >&2\n' "$cmd"
+            printf 'fi\n'
+            printf 'exit $retVal\n'
+          } >"$START_SCRIPT"
+          printf '%s' "$_script_hash" >"${START_SCRIPT}.hash"
         fi
       else
         if [ ! -f "$START_SCRIPT" ]; then
-          execute_command="$(__trim "$su_exec $cmd_exec")"
-          cat <<EOF >"$START_SCRIPT"
-#!/usr/bin/env bash
-trap 'exitCode=\$?;[ \$exitCode -ne 0 ] && [ -f "\$SERVICE_PID_FILE" ] && rm -Rf "\$SERVICE_PID_FILE";exit \$exitCode' EXIT
-#
-set -Eeo pipefail
-# Setting up $cmd to run as ${SERVICE_USER:-root}
-retVal=10
-cmd="$cmd"
-args="$args"
-SERVICE_NAME="$SERVICE_NAME"
-SERVICE_PID_FILE="$SERVICE_PID_FILE"
-LOG_DIR="$LOG_DIR"
-execute_command="$execute_command"
-\$execute_command 2>>"/dev/stderr" >>"\$LOG_DIR/\$SERVICE_NAME.log" &
-execPid=\$!
-sleep 1
-if [ -n "\$execPid" ] && kill -0 "\$execPid" 2>/dev/null; then
-  echo "\$execPid" >"\$SERVICE_PID_FILE"
-  retVal=0
-else
-  retVal=10
-  echo "Failed to start $execute_command" >&2
-fi
-exit \$retVal
-
-EOF
+          local _q_su _q_cmd _q_args
+          _q_su=''
+          [ -n "$su_exec" ] && printf -v _q_su '%q ' $su_exec
+          printf -v _q_cmd '%q' "$cmd"
+          _q_args=''
+          [ -n "$args" ] && printf -v _q_args '%q ' $args
+          {
+            printf '#!/usr/bin/env bash\n'
+            printf "trap 'exitCode=\$?;[ \$exitCode -ne 0 ] && [ -f \"\$SERVICE_PID_FILE\" ] && rm -Rf \"\$SERVICE_PID_FILE\";exit \$exitCode' EXIT\n"
+            printf 'set -Eeo pipefail\n'
+            printf '# Setting up %s to run as %s\n' "$cmd" "${SERVICE_USER:-root}"
+            printf 'retVal=10\n'
+            printf 'SERVICE_NAME=%q\n' "$SERVICE_NAME"
+            printf 'SERVICE_PID_FILE=%q\n' "$SERVICE_PID_FILE"
+            printf 'LOG_DIR=%q\n' "$LOG_DIR"
+            printf '%s\n' "$_log_setup" "$_err_setup"
+            printf '%s %s %s %s %s &\n' \
+              "$_q_su" "$_q_cmd" "$_q_args" "$_out_redirect" "$_err_redirect"
+            printf 'execPid=$!\n'
+            printf 'sleep 1\n'
+            printf 'if [ -n "$execPid" ] && kill -0 "$execPid" 2>/dev/null; then\n'
+            printf '  echo "$execPid" >"$SERVICE_PID_FILE"\n'
+            printf '  retVal=0\n'
+            printf 'else\n'
+            printf '  retVal=10\n'
+            printf '  echo "Failed to start service %s" >&2\n' "$cmd"
+            printf 'fi\n'
+            printf 'exit $retVal\n'
+          } >"$START_SCRIPT"
+          printf '%s' "$_script_hash" >"${START_SCRIPT}.hash"
         fi
       fi
     fi
     if [ ! -x "$START_SCRIPT" ]; then
       chmod 755 -Rf "$START_SCRIPT"
     fi
-    if [ "$CONTAINER_INIT" != "yes" ]; then
-      eval sh -c "$START_SCRIPT"
+    if ! __is_true "$CONTAINER_INIT"; then
+      # W15: launch as bash, not sh, since the generated script uses bash-specific features
+      bash "$START_SCRIPT"
       runExitCode=$?
     fi
   fi
@@ -686,7 +744,7 @@ __run_secure_function() {
     for filesperms in "${USER_FILE_PREFIX}"/*; do
       if [ -e "$filesperms" ]; then
         chmod -Rf 600 "$filesperms"
-        chown -Rf $SERVICE_USER:$SERVICE_USER "$filesperms" 2>/dev/null
+        [ -n "$SERVICE_USER" ] && chown -Rf "$SERVICE_USER:$SERVICE_USER" "$filesperms" 2>/dev/null
       fi
     done 2>/dev/null | tee -p -a "/data/logs/init.txt"
   fi
@@ -694,7 +752,7 @@ __run_secure_function() {
     for filesperms in "${ROOT_FILE_PREFIX}"/*; do
       if [ -e "$filesperms" ]; then
         chmod -Rf 600 "$filesperms"
-        chown -Rf $SERVICE_USER:$SERVICE_USER "$filesperms" 2>/dev/null
+        [ -n "$SERVICE_USER" ] && chown -Rf "$SERVICE_USER:$SERVICE_USER" "$filesperms" 2>/dev/null
       fi
     done 2>/dev/null | tee -p -a "/data/logs/init.txt"
   fi
@@ -714,17 +772,20 @@ SERVICE_EXIT_CODE=0
 # application specific
 EXEC_CMD_NAME="${EXEC_CMD_BIN##*/}"
 SERVICE_PID_FILE="/run/init.d/$EXEC_CMD_NAME.pid"
-SERVICE_PID_NUMBER="$(__pgrep "$EXEC_CMD_NAME" 2>/dev/null || echo '')"
-_resolved="$(type -P "$EXEC_CMD_BIN" 2>/dev/null)"
-[ -n "$_resolved" ] && EXEC_CMD_BIN="$_resolved"
-_resolved="$(type -P "$EXEC_PRE_SCRIPT" 2>/dev/null)"
-[ -n "$_resolved" ] && EXEC_PRE_SCRIPT="$_resolved"
+if [ -n "$EXEC_CMD_BIN" ]; then
+  _resolved="$(type -P "$EXEC_CMD_BIN" 2>/dev/null || true)" || _resolved=""
+  [ -n "$_resolved" ] && EXEC_CMD_BIN="$_resolved"
+fi
+if [ -n "$EXEC_PRE_SCRIPT" ]; then
+  _resolved="$(type -P "$EXEC_PRE_SCRIPT" 2>/dev/null || true)" || _resolved=""
+  [ -n "$_resolved" ] && EXEC_PRE_SCRIPT="$_resolved"
+fi
 unset _resolved
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# Only run check
-if __check_service "$1"; then
+# Only run check when explicitly requested
+if [ "$1" = "check" ] && __check_service "$1"; then
   SERVICE_IS_RUNNING=yes
-else
+elif [ "$1" = "check" ]; then
   SERVICE_IS_RUNNING="no"
 fi
 # - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -757,16 +818,16 @@ fi
 if [ -z "$SERVICE_GROUP" ]; then
   SERVICE_GROUP="${SERVICE_USER:-$RUNAS_USER}"
 fi
-if [ "$IS_WEB_SERVER" = "yes" ]; then
+if __is_true "$IS_WEB_SERVER"; then
   RESET_ENV="yes"
   __is_htdocs_mounted
 fi
-if [ "$IS_WEB_SERVER" = "yes" ] && [ -z "$SERVICE_PORT" ]; then
+if __is_true "$IS_WEB_SERVER" && [ -z "$SERVICE_PORT" ]; then
   SERVICE_PORT="80"
 fi
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # Database env
-if [ "$IS_DATABASE_SERVICE" = "yes" ] || [ "$USES_DATABASE_SERVICE" = "yes" ]; then
+if __is_true "$IS_DATABASE_SERVICE" || __is_true "$USES_DATABASE_SERVICE"; then
   RESET_ENV="no"
   DATABASE_CREATE="${ENV_DATABASE_CREATE:-$DATABASE_CREATE}"
   DATABASE_USER_NORMAL="${ENV_DATABASE_USER:-${DATABASE_USER_NORMAL:-$user_name}}"
@@ -888,14 +949,6 @@ if [ -n "$root_user_pass" ]; then
   echo "$root_user_pass" >"${ROOT_FILE_PREFIX}/${SERVICE_NAME}_pass"
 fi
 # - - - - - - - - - - - - - - - - - - - - - - - - -
-# create needed dirs
-if [ ! -d "$LOG_DIR" ]; then
-  mkdir -p "$LOG_DIR"
-fi
-if [ ! -d "$RUN_DIR" ]; then
-  mkdir -p "$RUN_DIR"
-fi
-# - - - - - - - - - - - - - - - - - - - - - - - - -
 # Allow per init script usernames and passwords
 if __file_exists_with_content "${USER_FILE_PREFIX}/${SERVICE_NAME}_name"; then
   user_name="$(<"${USER_FILE_PREFIX}/${SERVICE_NAME}_name")"
@@ -981,7 +1034,7 @@ __fix_permissions "$SERVICE_USER" "$SERVICE_GROUP"
 __run_pre_execute_checks 2>/dev/stderr | tee -a -p "/data/logs/entrypoint.log" "/data/logs/init.txt" || return 20
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 __run_start_script 2>>/dev/stderr | tee -p -a "/data/logs/entrypoint.log"
-errorCode=$?
+errorCode=${PIPESTATUS[0]}
 if [ -n "$EXEC_CMD_BIN" ]; then
   if [ "$errorCode" -eq 0 ]; then
     SERVICE_EXIT_CODE=0
@@ -993,10 +1046,10 @@ if [ -n "$EXEC_CMD_BIN" ]; then
       rm -Rf "$SERVICE_PID_FILE"
     fi
   fi
-  SERVICE_EXIT_CODE=0
 fi
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 # start the post execute function in background
 __post_execute 2>"/dev/stderr" | tee -p -a "/data/logs/init.txt" &
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 __script_exit $SERVICE_EXIT_CODE
+# vim: set ft=sh ts=4 sw=4 st=4 et :

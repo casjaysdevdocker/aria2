@@ -10,7 +10,6 @@
 # @@File             :  post-hook.sh
 # @@Description      :  post script
 # @@Changelog        :  newScript
-# @@TODO             :  Refactor code
 # @@Other            :
 # @@Resource         :  https://aria2.github.io/manual/en/html/aria2c.html#event-hook
 # @@Terminal App     :  no

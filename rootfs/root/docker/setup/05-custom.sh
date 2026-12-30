@@ -1,56 +1,51 @@
 #!/usr/bin/env bash
-# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-##@Version           :  202605101200-git
-# @@Author           :  CasjaysDev
-# @@Contact          :  CasjaysDev <docker-admin@casjaysdev.pro>
-# @@License          :  MIT
-# @@ReadME           :
-# @@Copyright        :  Copyright 2026 CasjaysDev
-# @@Created          :  Mon Aug 28 06:48:42 PM EDT 2023
-# @@File             :  05-custom.sh
-# @@Description      :  build-time custom: install AriaNg from prebundled zip + wipe-and-replace configs
-# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# shellcheck shell=bash
-# shellcheck disable=SC2016,SC2031,SC2120,SC2155,SC2199,SC2317
-# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# Set bash options
-set -o pipefail
-[ "$DEBUGGER" = "on" ] && echo "Enabling debugging" && set -x$DEBUGGER_OPTIONS
-# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# Set env variables
-exitCode=0
+# casjaysdevdocker/aria2 - install the pinned AriaNg web client.
+set -euo pipefail
+
+ARIANG_VERSION="1.3.15"
+ARIANG_SHA256="d2317e441966ad31f1e342cb6a6cc1c51808fb0a10cf6e39cb30b0517b3e7823"
+ARIANG_URL="https://github.com/mayswind/AriaNg/releases/download/${ARIANG_VERSION}/AriaNg-${ARIANG_VERSION}.zip"
 ARIANG_HOME="/usr/local/share/ariang"
-ARIANG_SRC_DIR="/tmp/ariang-src"
-# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# Wipe-and-replace per-service configs (per template §4)
-for d in aria2 nginx; do
-  [ -d "/tmp/etc/$d" ] || continue
-  echo "Wiping /etc/$d and copying from /tmp/etc/$d"
-  rm -Rf "/etc/$d"/*
-  cp -Rf "/tmp/etc/$d/." "/etc/$d/"
-  # restage template-files/config so first-run seed gets the optimized config
-  mkdir -p "/usr/local/share/template-files/config/$d"
-  cp -Rf "/etc/$d/." "/usr/local/share/template-files/config/$d/"
+DOWNLOAD_DIR="$(mktemp -d /tmp/ariang-XXXXXX)"
+trap 'rm -r -- "$DOWNLOAD_DIR"' EXIT
+
+for service_dir in aria2 nginx; do
+  source_dir="/tmp/etc/$service_dir"
+  target_dir="/etc/$service_dir"
+  if [ -d "$source_dir" ]; then
+    mkdir -p "$target_dir"
+    cp -R "$source_dir/." "$target_dir/"
+  fi
 done
-# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# Install AriaNg from the host-prebundled zip (buildx network can't reach github reliably)
-\rm -Rf "${ARIANG_HOME:?}"
-\mkdir -p "${ARIANG_HOME:?}"
-ARIANG_ZIP=""
-if [ -d "$ARIANG_SRC_DIR" ]; then
-  ARIANG_ZIP="$(ls -1 "$ARIANG_SRC_DIR"/AriaNg-*.zip 2>/dev/null | head -n1 || true)"
-fi
-if [ -n "$ARIANG_ZIP" ] && [ -f "$ARIANG_ZIP" ]; then
-  echo "Extracting prebundled AriaNg: $ARIANG_ZIP -> $ARIANG_HOME"
-  unzip -qq "$ARIANG_ZIP" -d "$ARIANG_HOME"
-  exitCode=$?
+
+ARCHIVE="${DOWNLOAD_DIR}/AriaNg-${ARIANG_VERSION}.zip"
+LOCAL_ARCHIVE="/tmp/ariang-src/AriaNg-${ARIANG_VERSION}.zip"
+if [ -f "$LOCAL_ARCHIVE" ]; then
+  cp "$LOCAL_ARCHIVE" "$ARCHIVE"
 else
-  echo "ERROR: AriaNg zip not found at $ARIANG_SRC_DIR/AriaNg-*.zip" >&2
-  echo "       Place AriaNg-X.Y.Z.zip from https://github.com/mayswind/AriaNg/releases there." >&2
-  exitCode=9
+  curl --fail --location --silent --show-error --connect-timeout 10 --max-time 180 \
+    --output "$ARCHIVE" "$ARIANG_URL"
 fi
-# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-# Create runtime dirs that aria2 + nginx need on first start
-mkdir -p /run/nginx /run/aria2 /data/downloads/aria2 /data/logs/aria2 /data/logs/nginx /var/log/nginx
-# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-exit $exitCode
+printf '%s  %s\n' "$ARIANG_SHA256" "$ARCHIVE" | sha256sum -c -
+if [ -f "$LOCAL_ARCHIVE" ]; then
+  rm -- "$LOCAL_ARCHIVE"
+fi
+
+mkdir -p "$ARIANG_HOME"
+unzip -q "$ARCHIVE" -d "$ARIANG_HOME"
+
+ARIANG_BUNDLE="$(find "$ARIANG_HOME/js" -maxdepth 1 -type f -name 'aria-ng-*.min.js' -print -quit)"
+if [ -z "$ARIANG_BUNDLE" ] || ! grep -q 'rpcHost:""' "$ARIANG_BUNDLE" \
+  || ! grep -q 'rpcPort:"6800"' "$ARIANG_BUNDLE" \
+  || ! grep -q 'protocol:"http"' "$ARIANG_BUNDLE"; then
+  echo "AriaNg ${ARIANG_VERSION} bundle has unexpected RPC defaults" >&2
+  exit 1
+fi
+sed -i \
+  -e 's@rpcHost:""@rpcHost:location.hostname@' \
+  -e 's@rpcPort:"6800"@rpcPort:location.port||(location.protocol==="https:"?"443":"80")@' \
+  -e 's@protocol:"http"@protocol:location.protocol.slice(0,-1)@' \
+  "$ARIANG_BUNDLE"
+
+mkdir -p /run/nginx /run/aria2 /data/downloads/aria2 \
+  /data/logs/aria2 /data/logs/nginx /var/log/nginx

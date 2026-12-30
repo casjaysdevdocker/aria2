@@ -1,56 +1,90 @@
 #!/usr/bin/env bash
-# casjaysdevdocker/aria2 - launches aria2c (background) then nginx (foreground).
-#
-# Single command for the framework's EXEC_CMD_BIN slot. The framework only
-# reliably runs one init.d script, so we combine both services here.
-set -e
+# Start aria2c and nginx and keep both supervised by the container init.
+set -euo pipefail
 
-# Runtime dirs
 mkdir -p /run/aria2 /tmp/aria2 /data/logs/aria2 /data/logs/nginx \
-         /data/downloads/aria2 /config/aria2 /config/nginx
-chmod 1777 /tmp/aria2 2>/dev/null || true
+  /data/downloads/aria2 /config/aria2 /config/nginx
 
-# Resolve binaries
 ARIA2C_BIN="$(command -v aria2c || true)"
-NGINX_BIN="$(command -v nginx || echo /usr/sbin/nginx)"
-[ -x "$ARIA2C_BIN" ] || { echo "aria2c not found in PATH" >&2; exit 2; }
-[ -x "$NGINX_BIN" ] || { echo "nginx not found at $NGINX_BIN" >&2; exit 3; }
-
-# Locate aria2.conf — prefer /config/aria2/aria2.conf (user-editable),
-# fall back to /etc/aria2/aria2.conf.
-ARIA2_CONF=""
-for c in /config/aria2/aria2.conf /etc/aria2/aria2.conf; do
-  if [ -f "$c" ]; then ARIA2_CONF="$c"; break; fi
+NGINX_BIN="$(command -v nginx || true)"
+CURL_BIN="$(command -v curl || true)"
+for binary in "$ARIA2C_BIN" "$NGINX_BIN" "$CURL_BIN"; do
+  if [ -z "$binary" ] || [ ! -x "$binary" ]; then
+    echo "Required service binary is missing: ${binary:-unknown}" >&2
+    exit 69
+  fi
 done
-[ -n "$ARIA2_CONF" ] || { echo "aria2.conf not found" >&2; exit 4; }
 
-# Ensure session file exists (aria2c errors if --input-file is set but missing)
-if grep -q '^input-file=' "$ARIA2_CONF" 2>/dev/null; then
-  session_file="$(grep '^input-file=' "$ARIA2_CONF" | head -1 | cut -d= -f2-)"
-  [ -n "$session_file" ] && [ ! -f "$session_file" ] && touch "$session_file" 2>/dev/null || true
+ARIA2_CONF="${ARIA2_CONF:-/config/aria2/aria2.conf}"
+NGINX_CONF="${NGINX_CONF:-/config/nginx/nginx.conf}"
+if [ ! -f "$ARIA2_CONF" ] || [ ! -f "$NGINX_CONF" ]; then
+  echo "aria2 or nginx configuration file is missing" >&2
+  exit 78
 fi
 
-# Locate nginx.conf
-NGINX_CONF=""
-for c in /config/nginx/nginx.conf /etc/nginx/nginx.conf; do
-  if [ -f "$c" ]; then NGINX_CONF="$c"; break; fi
-done
-[ -n "$NGINX_CONF" ] || { echo "nginx.conf not found" >&2; exit 5; }
-
-# Start aria2c in background (only if not already running)
-if ! pgrep -x aria2c >/dev/null 2>&1; then
-  "$ARIA2C_BIN" --conf-path="$ARIA2_CONF" \
-    >>/data/logs/aria2/aria2c.log 2>>/data/logs/aria2/aria2c-err.log &
-  # wait up to 15s for the RPC port (default 6800)
-  rpc_port="$(grep '^rpc-listen-port=' "$ARIA2_CONF" 2>/dev/null | head -1 | cut -d= -f2-)"
-  rpc_port="${rpc_port:-6800}"
-  i=0
-  while ! (netstat -tnlp 2>/dev/null || ss -tnlp 2>/dev/null) | grep -q ":${rpc_port}\b" && [ $i -lt 15 ]; do
-    sleep 1
-    i=$((i + 1))
-  done
+rpc_port="$(sed -n 's/^rpc-listen-port=//p' "$ARIA2_CONF" | head -n 1)"
+rpc_port="${rpc_port:-6800}"
+if ! [[ "$rpc_port" =~ ^[0-9]+$ ]] || ((rpc_port < 1 || rpc_port > 65535)); then
+  echo "Invalid aria2 RPC port in $ARIA2_CONF" >&2
+  exit 78
 fi
 
-# nginx in foreground (nginx.conf must have daemon off; for daemon-off mode the
-# framework's & wrapping still works — the wrapper process just stays bound to nginx).
-exec "$NGINX_BIN" -c "$NGINX_CONF"
+session_file="$(sed -n 's/^input-file=//p' "$ARIA2_CONF" | head -n 1)"
+if [ -n "$session_file" ]; then
+  mkdir -p "$(dirname "$session_file")"
+  touch "$session_file"
+fi
+
+"$ARIA2C_BIN" --conf-path="$ARIA2_CONF" \
+  >>/data/logs/aria2/aria2c.log 2>>/data/logs/aria2/aria2c-err.log &
+aria2_pid=$!
+nginx_pid=""
+stop_services() {
+  trap - TERM INT
+  [ -n "$nginx_pid" ] && kill -TERM "$nginx_pid" 2>/dev/null || true
+  kill -TERM "$aria2_pid" 2>/dev/null || true
+  [ -n "$nginx_pid" ] && wait "$nginx_pid" 2>/dev/null || true
+  wait "$aria2_pid" 2>/dev/null || true
+}
+trap stop_services TERM INT
+
+rpc_secret="${RPC_SECRET:-$(sed -n 's/^rpc-secret=//p' "$ARIA2_CONF" | head -n 1)}"
+if [ -n "$rpc_secret" ]; then
+  rpc_request="$(jq -cn --arg token "token:${rpc_secret}" '{jsonrpc:"2.0",id:"health",method:"aria2.getVersion",params:[$token]}')"
+else
+  rpc_request='{"jsonrpc":"2.0","id":"health","method":"aria2.getVersion","params":[]}'
+fi
+ready=0
+for _ in $(seq 1 30); do
+  if ! kill -0 "$aria2_pid" 2>/dev/null; then
+    echo "aria2c exited before RPC became ready" >&2
+    stop_services
+    exit 1
+  fi
+  if printf '%s' "$rpc_request" | "$CURL_BIN" --silent --show-error --max-time 2 \
+    --output /dev/null --write-out '%{http_code}' \
+    --header 'Content-Type: application/json' --data-binary @- \
+    "http://127.0.0.1:${rpc_port}/jsonrpc" 2>/dev/null | grep -qx '200'; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+if [ "$ready" -ne 1 ]; then
+  echo "aria2 RPC did not become ready on port $rpc_port" >&2
+  stop_services
+  exit 75
+fi
+
+"$NGINX_BIN" -t -c "$NGINX_CONF"
+"$NGINX_BIN" -g 'daemon off;' -c "$NGINX_CONF" \
+  >>/data/logs/nginx/nginx.log 2>>/data/logs/nginx/nginx-err.log &
+nginx_pid=$!
+
+set +e
+wait -n "$aria2_pid" "$nginx_pid"
+status=$?
+set -e
+echo "aria2c or nginx exited unexpectedly" >&2
+stop_services
+exit "${status:-1}"

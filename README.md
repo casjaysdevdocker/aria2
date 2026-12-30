@@ -1,101 +1,54 @@
 ## 👋 Welcome to aria2 🚀
 
-A self-contained Docker image running **aria2c** (multi-protocol download daemon) with the **AriaNg** web UI served by **nginx**. Supports HTTP/HTTPS, FTP, BitTorrent, Metalink, and WebSocket RPC.
+A self-contained Docker image running **aria2c**, nginx, and the AriaNg web UI. It supports HTTP, HTTPS, FTP, SFTP, BitTorrent, and Metalink downloads.
 
----
-
-## 🚀 Quick start
+## Quick start
 
 ```shell
 docker run -d \
-  --restart always \
+  --restart unless-stopped \
   --name casjaysdevdocker-aria2 \
-  --hostname aria2 \
-  -e TZ=${TIMEZONE:-America/New_York} \
+  -e TZ=America/New_York \
   -v /srv/docker/aria2/config:/config:z \
   -v /srv/docker/aria2/data:/data:z \
-  -p 80:80 \
+  -p 8080:80 \
   -p 6800:6800 \
-  -p 6888:6888 \
+  -p 6888:6888/tcp \
+  -p 6888:6888/udp \
   casjaysdevdocker/aria2:latest
 ```
 
-Open `http://localhost` to access the AriaNg web interface.
+Open `http://localhost:8080`. AriaNg uses the browser page's host, port, and protocol for its RPC connection, so port mappings and HTTPS reverse proxies work without editing the bundled client.
 
----
-
-## 🐳 docker-compose
-
-```yaml
-version: "2"
-services:
-  aria2:
-    image: casjaysdevdocker/aria2:latest
-    container_name: casjaysdevdocker-aria2
-    hostname: aria2
-    restart: always
-    environment:
-      - TZ=America/New_York
-    volumes:
-      - /srv/docker/aria2/config:/config:z
-      - /srv/docker/aria2/data:/data:z
-    ports:
-      - 80:80       # AriaNg web UI + proxied RPC
-      - 6800:6800   # aria2c direct JSON-RPC / WebSocket
-      - 6888:6888   # BitTorrent peer / DHT
-```
-
----
-
-## 🔧 Environment variables
+## Configuration
 
 | Variable | Default | Description |
-|---|---|---|
+|---|---:|---|
 | `TZ` | `America/New_York` | Container timezone |
-| `RPC_PORT` | `6800` | aria2c RPC listen port |
-| `RPC_SECRET` | _(unset)_ | aria2c RPC secret token (blank = no auth) |
-| `CUSTOM_TRACKER_URL` | _(unset)_ | URL to fetch fresh BT tracker list (P3TERX format) |
+| `SERVICE_PORT` | `80` | nginx web UI and proxied RPC port |
+| `RPC_PORT` | `6800` | aria2c RPC port |
+| `RPC_SECRET` | empty | Optional aria2 RPC secret; enter the same secret in AriaNg's connection settings |
+| `CUSTOM_TRACKER_URL` | empty | Optional comma-separated tracker URL list |
 
----
+The first start seeds `/config/aria2/aria2.conf` and `/config/nginx/nginx.conf` from the image. Edit those files to change service settings. `RPC_PORT`, `RPC_SECRET`, and `SERVICE_PORT` are applied at startup. Use `/data/downloads/aria2` for downloads; logs are in `/data/logs/aria2` and `/data/logs/nginx`.
 
-## 📁 Volumes
-
-| Path | Purpose |
-|---|---|
-| `/config` | User-editable config — `aria2/aria2.conf`, `aria2/aria2.session`, `nginx/nginx.conf`, AriaNg client config |
-| `/data` | Downloads at `/data/downloads/aria2/`; logs at `/data/logs/{aria2,nginx}/` |
-
-Seeded on first run from the image defaults. Edit `/config/aria2/aria2.conf` to tune aria2c; restart the container to apply.
-
----
-
-## 🌐 Ports
-
-| Port | Protocol | Purpose |
+| Container port | Protocol | Purpose |
 |---|---|---|
-| `80` | TCP | AriaNg web UI (nginx); also proxies `/jsonrpc` and `/rpc` to aria2c |
-| `6800` | TCP | aria2c JSON-RPC / WebSocket (direct, bypasses nginx) |
-| `6888` | TCP/UDP | BitTorrent peer connections and DHT |
+| `80` | TCP | AriaNg UI and nginx RPC proxy |
+| `6800` | TCP | Direct aria2 JSON-RPC and WebSocket |
+| `6888` | TCP/UDP | BitTorrent peers and DHT |
 
----
-
-## 🔨 Build from source
+## Build from source
 
 ```shell
-git clone "https://github.com/casjaysdevdocker/aria2" "$HOME/Projects/github/casjaysdevdocker/aria2"
+git clone https://github.com/casjaysdevdocker/aria2 "$HOME/Projects/github/casjaysdevdocker/aria2"
 cd "$HOME/Projects/github/casjaysdevdocker/aria2"
-
-# pre-bundle AriaNg (required before buildx — GitHub SSL is blocked inside the sandbox)
-mkdir -p rootfs/tmp/ariang-src
-curl -fsSL -o rootfs/tmp/ariang-src/AriaNg-1.3.13.zip \
-  https://github.com/mayswind/AriaNg/releases/download/1.3.13/AriaNg-1.3.13.zip
-
 buildx
 ```
 
----
+The build downloads a pinned AriaNg release and checks its SHA-256 before installation. For restricted build networks, an already downloaded archive can be supplied at `rootfs/tmp/ariang-src/AriaNg-1.3.15.zip`; the same checksum is required.
 
-## 👤 Authors
+## Authors
 
-🤖 casjay: [Github](https://github.com/casjay) 🤖
-⛵ casjaysdevdocker: [Github](https://github.com/casjaysdevdocker) [Docker](https://hub.docker.com/u/casjaysdevdocker) ⛵
+casjay: [GitHub](https://github.com/casjay)
+casjaysdevdocker: [GitHub](https://github.com/casjaysdevdocker) · [Docker Hub](https://hub.docker.com/u/casjaysdevdocker)
